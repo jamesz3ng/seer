@@ -1,0 +1,18 @@
+[package]
+name = "seer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.102"
+clap = { version = "4.5", features = ["derive"] }
+ignore = "0.4.25"
+pdf-extract = "0.10"
+csv = "1.4"
+fastembed = "5"
+sqlite-vec = "0.1.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6.0.0"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+sha2 = "0.11.0"
+hex = "0.4.3"
