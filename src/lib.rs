@@ -28,6 +28,8 @@ pub fn run(config: Config) {
 }
 
 fn index(path: &str) {
+    let start = std::time::Instant::now();
+
     let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
     let db = db::Database::open().expect("Failed to open database");
 
@@ -80,6 +82,9 @@ fn index(path: &str) {
             Err(err) => eprintln!("Error: {}", err),
         }
     }
+
+    let elapsed = start.elapsed();
+    println!("Indexed in {:.2}", elapsed.as_secs_f64());
 }
 
 fn hash_content(content: &str) -> String {
