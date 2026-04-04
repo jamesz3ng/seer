@@ -89,4 +89,27 @@ fn hash_content(content: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn search(query: &str) {}
+fn search(query: &str) {
+    let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
+    let db = db::Database::open().expect("Failed to open database");
+
+    let embeddings = embedder.embed(vec![query]).expect("Failed to embed query");
+
+    let results = db
+        .search(&embeddings[0], 5)
+        .expect("Failed to search database");
+
+    if results.is_empty() {
+        println!("No results found for: {}", query);
+        return;
+    }
+
+    for (i, result) in results.iter().enumerate() {
+        println!(
+            "{}. {} (distance: {:.4})",
+            i + 1,
+            result.path,
+            result.distance
+        )
+    }
+}

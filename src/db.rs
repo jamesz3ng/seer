@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck;
-use rusqlite::{ffi::sqlite3_auto_extension, params, Connection};
+use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
 use sqlite_vec::sqlite3_vec_init;
 use std::cell::RefCell;
 
@@ -100,9 +100,8 @@ impl Database {
             "SELECT e.rowid, e.distance, m.path
             FROM embeddings e
             JOIN file_metadata m ON e.rowid = m.id
-            WHERE e.embedding MATCH ?
-            ORDER BY e.distance
-            LIMIT ?",
+            WHERE e.embedding MATCH ? AND k = ?
+            ORDER BY e.distance",
         )?;
 
         let rows = stmt.query_map(
