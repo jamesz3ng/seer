@@ -68,6 +68,51 @@ impl Database {
         })
     }
 
+    pub fn batch_insert(&self, entries: &[(String, String, Vec<f32>)]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction()?;
+
+        let indexed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+
+        let mut indexed = 0;
+
+        {
+            let mut meta_stmt = tx.prepare(
+                "INSERT INTO file_metadata (path, content_hash, indexed_at) VALUES (?, ?, ?)",
+            )?;
+            let mut embed_stmt =
+                tx.prepare("INSERT INTO embeddings (rowid, embedding) VALUES (?, ?)")?;
+            let mut delete_stmt = tx.prepare("DELETE FROM file_metadata WHERE id = ?")?;
+
+            for (path, hash, embedding) in entries {
+                if meta_stmt.execute(params![path, hash, indexed_at]).is_err() {
+                    continue;
+                }
+
+                let id = tx.last_insert_rowid();
+
+                if embed_stmt
+                    .execute(params![id, bytemuck::cast_slice::<f32, u8>(embedding)])
+                    .is_err()
+                {
+                    let _ = delete_stmt.execute(params![id]);
+                    continue;
+                }
+
+                indexed += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(indexed)
+    }
+
     pub fn insert(&self, path: &str, content_hash: &str, embedding: &[f32]) -> Result<i64> {
         let mut conn = self.conn.borrow_mut();
 
