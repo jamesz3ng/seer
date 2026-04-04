@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 
+mod parser;
+
 #[derive(Debug, Parser)]
 #[command(name = "seer")]
 #[command(about = "A CLI tool", long_about = None)]
@@ -30,7 +32,18 @@ fn index(path: &str) {
         match result {
             Ok(entry) => {
                 if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    println!("{}", entry.path().display());
+                    let file_path = entry.path();
+                    if !parser::is_supported(file_path) {
+                        continue;
+                    }
+
+                    match parser::parse_file(file_path) {
+                        Ok(content) => {
+                            println!("--- {} ---", file_path.display());
+                            println!("{}", content);
+                        }
+                        Err(err) => eprintln!("Error parsing {}: {}", file_path.display(), err),
+                    }
                 }
             }
             Err(err) => eprintln!("Error: {}", err),
