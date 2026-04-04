@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 
+pub mod embedder;
 mod parser;
 
 #[derive(Debug, Parser)]

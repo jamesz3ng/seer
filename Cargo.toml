@@ -9,3 +9,7 @@ clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4.25"
 pdf-extract = "0.10"
 csv = "1.4"
+fastembed = "5"
+sqlite-vec = "0.1.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zerocopy = "0.8"

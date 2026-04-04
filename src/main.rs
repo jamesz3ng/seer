@@ -1,5 +1,5 @@
 use clap::Parser;
-use seer::{run, Config};
+use seer::{Config, run};
 
 fn main() {
     let config = Config::parse();
