@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 
+mod db;
 pub mod embedder;
 mod parser;
 
@@ -14,20 +15,22 @@ pub struct Config {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Index files in a directory
-    Index {
-        /// Path to the directory
-        path: String,
-    },
+    Index { path: String },
+
+    Search { query: String },
 }
 
 pub fn run(config: Config) {
     match config.command {
         Commands::Index { path } => index(&path),
+        Commands::Search { query } => search(&query),
     }
 }
 
 fn index(path: &str) {
+    let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
+    let db = db::Database::open().expect("Failed to open database");
+
     let walker = WalkBuilder::new(path).build();
     for result in walker {
         match result {
@@ -40,8 +43,35 @@ fn index(path: &str) {
 
                     match parser::parse_file(file_path) {
                         Ok(content) => {
-                            println!("--- {} ---", file_path.display());
-                            println!("{}", content);
+                            let content_hash = hash_content(&content);
+
+                            if !db
+                                .needs_reindex(file_path.to_str().unwrap_or(""), &content_hash)
+                                .expect("Failed to check reindex status")
+                            {
+                                continue;
+                            }
+
+                            let embeddings = embedder
+                                .embed(vec![&content])
+                                .expect("Failed to embed content");
+
+                            let embedding = &embeddings[0];
+                            let path_str = file_path.to_str().unwrap_or("");
+
+                            if db
+                                .get_by_path(path_str)
+                                .expect("Failed to query database")
+                                .is_some()
+                            {
+                                db.update(path_str, &content_hash, embedding)
+                                    .expect("Failed to update document");
+                            } else {
+                                db.insert(path_str, &content_hash, embedding)
+                                    .expect("Failed to insert document");
+                            }
+
+                            println!("Indexed: {}", file_path.display());
                         }
                         Err(err) => eprintln!("Error parsing {}: {}", file_path.display(), err),
                     }
@@ -51,3 +81,12 @@ fn index(path: &str) {
         }
     }
 }
+
+fn hash_content(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn search(query: &str) {}
