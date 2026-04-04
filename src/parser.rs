@@ -1,6 +1,51 @@
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+use pdfium_render::prelude::*;
+
+/// Global Pdfium instance - initialized once on first use, then reused.
+/// This avoids the overhead of loading the library for each PDF file.
+static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
+
+/// Get or initialize the global Pdfium instance.
+/// Attempts to bind to a local library first (in current directory or executable directory),
+/// then falls back to system library.
+fn get_pdfium() -> Result<&'static Pdfium> {
+    let result = PDFIUM.get_or_init(|| {
+        // Try to find pdfium library in common locations
+        let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./"))
+            .or_else(|_| {
+                // Try executable directory
+                if let Ok(exe_path) = std::env::current_exe() {
+                    if let Some(exe_dir) = exe_path.parent() {
+                        if let Ok(bindings) = Pdfium::bind_to_library(
+                            Pdfium::pdfium_platform_library_name_at_path(exe_dir),
+                        ) {
+                            return Ok(bindings);
+                        }
+                    }
+                }
+                // Fall back to system library
+                Pdfium::bind_to_system_library()
+            });
+
+        match bindings {
+            Ok(b) => Ok(Pdfium::new(b)),
+            Err(e) => Err(format!(
+                "Failed to bind to Pdfium library: {:?}. \
+                Please ensure libpdfium.dylib (macOS), libpdfium.so (Linux), \
+                or pdfium.dll (Windows) is in the current directory or system path.",
+                e
+            )),
+        }
+    });
+
+    match result {
+        Ok(pdfium) => Ok(pdfium),
+        Err(e) => anyhow::bail!("Cannot find pdfium library: {}", e),
+    }
+}
 
 pub fn parse_file(path: &Path) -> Result<String> {
     let extension = path
@@ -66,7 +111,33 @@ fn parse_csv(path: &Path) -> Result<String> {
     Ok(result)
 }
 
+/// Parse PDF using PDFium (Google's PDF library from Chromium).
+/// Much faster than pure-Rust PDF libraries, especially for large documents.
 fn parse_pdf(path: &Path) -> Result<String> {
-    pdf_extract::extract_text(path)
-        .with_context(|| format!("Failed to extract text from PDF: {}", path.display()))
+    let pdfium = get_pdfium()?;
+
+    let document = pdfium
+        .load_pdf_from_file(path, None)
+        .map_err(|e| anyhow::anyhow!("Failed to load PDF '{}': {:?}", path.display(), e))?;
+
+    let mut text = String::new();
+
+    for page in document.pages().iter() {
+        match page.text() {
+            Ok(page_text) => {
+                text.push_str(&page_text.all());
+                text.push('\n');
+            }
+            Err(e) => {
+                // Log but continue - some pages may have issues but we want to extract what we can
+                eprintln!(
+                    "Warning: Failed to extract text from a page in '{}': {:?}",
+                    path.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    Ok(text)
 }

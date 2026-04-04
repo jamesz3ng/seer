@@ -15,3 +15,8 @@ target
 
 .fastembed_cache
 change_log
+
+# PDFium library (downloaded separately, not committed)
+libpdfium.dylib
+libpdfium.so
+pdfium.dll

@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.102"
 clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4.25"
-pdf-extract = "0.10"
+pdfium-render = { version = "0.9", default-features = false, features = ["thread_safe", "pdfium_latest"] }
 csv = "1.4"
 fastembed = "5"
 sqlite-vec = "0.1.9"
