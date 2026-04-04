@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck;
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
+use rusqlite::{ffi::sqlite3_auto_extension, params, Connection};
 use sqlite_vec::sqlite3_vec_init;
 use std::cell::RefCell;
 
@@ -41,6 +41,13 @@ impl Database {
         }
 
         let conn = Connection::open(path)?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -64000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
 
         // Create metadata table for file information
         conn.execute(
