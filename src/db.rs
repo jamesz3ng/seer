@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck;
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
+use rusqlite::{ffi::sqlite3_auto_extension, params, Connection};
 use sqlite_vec::sqlite3_vec_init;
 use std::cell::RefCell;
 
@@ -11,6 +11,7 @@ pub const EMBEDDING_DIM: usize = 384;
 pub struct SearchResult {
     pub id: i64,
     pub path: String,
+    pub snippet: String,
     pub distance: f32,
 }
 
@@ -70,12 +71,27 @@ impl Database {
             [],
         )?;
 
+        // Create chunks table for storing chunk text
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chunks (
+                id INTEGER PRIMARY KEY,
+                file_id INTEGER NOT NULL REFERENCES file_metadata(id),
+                chunk_index INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                UNIQUE(file_id, chunk_index)
+            )",
+            [],
+        )?;
+
         Ok(Self {
             conn: RefCell::new(conn),
         })
     }
 
-    pub fn batch_insert(&self, entries: &[(String, String, Vec<f32>)]) -> Result<usize> {
+    pub fn batch_insert(
+        &self,
+        entries: &[(String, String, Vec<(String, Vec<f32>)>)],
+    ) -> Result<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
@@ -93,26 +109,48 @@ impl Database {
             let mut meta_stmt = tx.prepare(
                 "INSERT INTO file_metadata (path, content_hash, indexed_at) VALUES (?, ?, ?)",
             )?;
+            let mut chunk_stmt =
+                tx.prepare("INSERT INTO chunks (file_id, chunk_index, text) VALUES (?, ?, ?)")?;
             let mut embed_stmt =
                 tx.prepare("INSERT INTO embeddings (rowid, embedding) VALUES (?, ?)")?;
-            let mut delete_stmt = tx.prepare("DELETE FROM file_metadata WHERE id = ?")?;
+            let mut delete_meta_stmt = tx.prepare("DELETE FROM file_metadata WHERE id = ?")?;
 
-            for (path, hash, embedding) in entries {
+            for (path, hash, chunks) in entries {
                 if meta_stmt.execute(params![path, hash, indexed_at]).is_err() {
                     continue;
                 }
 
-                let id = tx.last_insert_rowid();
+                let file_id = tx.last_insert_rowid();
 
-                if embed_stmt
-                    .execute(params![id, bytemuck::cast_slice::<f32, u8>(embedding)])
-                    .is_err()
-                {
-                    let _ = delete_stmt.execute(params![id]);
-                    continue;
+                let mut all_chunks_ok = true;
+                for (i, (text, embedding)) in chunks.iter().enumerate() {
+                    if chunk_stmt
+                        .execute(params![file_id, i as i64, text])
+                        .is_err()
+                    {
+                        all_chunks_ok = false;
+                        break;
+                    }
+
+                    let chunk_id = tx.last_insert_rowid();
+
+                    if embed_stmt
+                        .execute(params![
+                            chunk_id,
+                            bytemuck::cast_slice::<f32, u8>(embedding)
+                        ])
+                        .is_err()
+                    {
+                        all_chunks_ok = false;
+                        break;
+                    }
                 }
 
-                indexed += 1;
+                if all_chunks_ok {
+                    indexed += 1;
+                } else {
+                    let _ = delete_meta_stmt.execute(params![file_id]);
+                }
             }
         }
 
@@ -149,9 +187,10 @@ impl Database {
     pub fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResult>> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
-            "SELECT e.rowid, e.distance, m.path
+            "SELECT e.rowid, e.distance, m.path, c.text
             FROM embeddings e
-            JOIN file_metadata m ON e.rowid = m.id
+            JOIN chunks c ON e.rowid = c.id
+            JOIN file_metadata m ON c.file_id = m.id
             WHERE e.embedding MATCH ? AND k = ?
             ORDER BY e.distance",
         )?;
@@ -163,6 +202,7 @@ impl Database {
                     id: row.get(0)?,
                     distance: row.get(1)?,
                     path: row.get(2)?,
+                    snippet: row.get(3)?,
                 })
             },
         )?;
@@ -189,8 +229,12 @@ impl Database {
     pub fn delete(&self, id: i64) -> Result<()> {
         let mut conn = self.conn.borrow_mut();
         let tx = conn.transaction()?;
+        tx.execute("DELETE FROM chunks WHERE file_id = ?", params![id])?;
         tx.execute("DELETE FROM file_metadata WHERE id = ?", params![id])?;
-        tx.execute("DELETE FROM embeddings WHERE rowid = ?", params![id])?;
+        tx.execute(
+            "DELETE FROM embeddings WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?)",
+            params![id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -221,7 +265,12 @@ impl Database {
     }
 
     /// Update an existing document's embedding and hash
-    pub fn update(&self, path: &str, content_hash: &str, embedding: &[f32]) -> Result<()> {
+    pub fn update(
+        &self,
+        path: &str,
+        content_hash: &str,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<()> {
         let id = self
             .get_by_path(path)?
             .ok_or_else(|| anyhow::anyhow!("Document not found: {}", path))?;
@@ -238,11 +287,27 @@ impl Database {
             params![content_hash, indexed_at, id],
         )?;
 
-        tx.execute("DELETE FROM embeddings WHERE rowid = ?", params![id])?;
+        tx.execute("DELETE FROM chunks WHERE file_id = ?", params![id])?;
         tx.execute(
-            "INSERT INTO embeddings (rowid, embedding) VALUES (?, ?)",
-            params![id, bytemuck::cast_slice::<f32, u8>(embedding)],
+            "DELETE FROM embeddings WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?)",
+            params![id],
         )?;
+
+        {
+            let mut chunk_stmt =
+                tx.prepare("INSERT INTO chunks (file_id, chunk_index, text) VALUES (?, ?, ?)")?;
+            let mut embed_stmt =
+                tx.prepare("INSERT INTO embeddings (rowid, embedding) VALUES (?, ?)")?;
+
+            for (i, (text, embedding)) in chunks.iter().enumerate() {
+                chunk_stmt.execute(params![id, i as i64, text])?;
+                let chunk_id = tx.last_insert_rowid();
+                embed_stmt.execute(params![
+                    chunk_id,
+                    bytemuck::cast_slice::<f32, u8>(embedding)
+                ])?;
+            }
+        }
 
         tx.commit()?;
         Ok(())

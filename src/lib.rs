@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 
+mod chunker;
 mod db;
 pub mod embedder;
 mod parser;
@@ -126,8 +127,9 @@ fn index(path: &str) {
     let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
     let db = db::Database::open().expect("Failed to open database");
 
-    const BATCH_SIZE: usize = 32;
-    let mut batch: Vec<(String, String, String)> = Vec::with_capacity(BATCH_SIZE);
+    const MAX_CHUNKS_PER_BATCH: usize = 64;
+    let mut batch: Vec<(String, String, Vec<String>)> = Vec::with_capacity(MAX_CHUNKS_PER_BATCH);
+    let mut total_chunks = 0;
     let mut stats = IndexStats::default();
 
     let walker = WalkBuilder::new(path).build();
@@ -186,6 +188,16 @@ fn index(path: &str) {
         }
 
         let content_hash = hash_content(&content);
+        let chunks: Vec<String> = chunker::chunk_text(&content)
+            .into_iter()
+            .filter(|c| c.len() >= 50)
+            .collect();
+
+        if chunks.is_empty() {
+            stats.files_skipped += 1;
+            continue;
+        }
+
         let path_str = file_path.to_str().unwrap_or("");
 
         match db.needs_reindex(path_str, &content_hash) {
@@ -201,9 +213,10 @@ fn index(path: &str) {
             }
         }
 
-        batch.push((path_str.to_string(), content, content_hash));
+        total_chunks += chunks.len();
+        batch.push((path_str.to_string(), content_hash, chunks));
 
-        if batch.len() >= BATCH_SIZE {
+        if total_chunks >= MAX_CHUNKS_PER_BATCH {
             match flush_batch(&mut embedder, &db, &mut batch) {
                 Ok((count, embed_time, db_time)) => {
                     stats.files_indexed += count;
@@ -212,6 +225,7 @@ fn index(path: &str) {
                 }
                 Err(err) => eprintln!("Error flushing batch: {}", err),
             }
+            total_chunks = 0;
         }
     }
 
@@ -235,22 +249,36 @@ fn index(path: &str) {
 fn flush_batch(
     embedder: &mut embedder::Embedder,
     db: &db::Database,
-    batch: &mut Vec<(String, String, String)>,
+    batch: &mut Vec<(String, String, Vec<String>)>,
 ) -> anyhow::Result<(usize, Duration, Duration)> {
-    let texts: Vec<&str> = batch
+    // Flatten all chunks across files into a single list for embedding
+    let all_texts: Vec<&str> = batch
         .iter()
-        .map(|(_, content, _)| content.as_str())
+        .flat_map(|(_, _, chunks)| chunks.iter().map(|t| t.as_str()))
         .collect();
 
     // Time the embedding operation
     let embed_start = Instant::now();
-    let embeddings = embedder.embed(texts)?;
+    let embeddings = embedder.embed(all_texts)?;
     let embed_time = embed_start.elapsed();
 
-    let entries: Vec<(String, String, Vec<f32>)> = batch
+    // Map embeddings back to their chunks
+    let mut embed_idx = 0;
+    let entries: Vec<(String, String, Vec<(String, Vec<f32>)>)> = batch
         .drain(..)
-        .zip(embeddings)
-        .map(|((path, _, hash), embedding)| (path, hash, embedding))
+        .map(|(path, hash, chunks)| {
+            let chunk_count = chunks.len();
+            let chunks_with_embeddings: Vec<(String, Vec<f32>)> = chunks
+                .into_iter()
+                .map(|text| {
+                    let embedding = embeddings[embed_idx].clone();
+                    embed_idx += 1;
+                    (text, embedding)
+                })
+                .collect();
+            assert_eq!(chunk_count, chunks_with_embeddings.len());
+            (path, hash, chunks_with_embeddings)
+        })
         .collect();
 
     // Time the database operation
@@ -290,7 +318,17 @@ fn search(query: &str) {
             i + 1,
             result.path,
             result.distance
-        )
+        );
+        println!("   {}", truncate_snippet(&result.snippet));
+    }
+}
+
+fn truncate_snippet(text: &str) -> String {
+    let max_len = 120;
+    if text.len() <= max_len {
+        text.trim().to_string()
+    } else {
+        format!("{}...", &text[..max_len].trim())
     }
 }
 
