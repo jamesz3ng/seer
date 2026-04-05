@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use bytemuck;
 use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
 use sqlite_vec::sqlite3_vec_init;
-use std::cell::RefCell;
+use std::sync::Mutex;
 
 pub const EMBEDDING_DIM: usize = 384;
 
@@ -16,7 +16,7 @@ pub struct SearchResult {
 }
 
 pub struct Database {
-    conn: RefCell<Connection>,
+    conn: Mutex<Connection>,
 }
 
 impl Database {
@@ -84,7 +84,7 @@ impl Database {
         )?;
 
         Ok(Self {
-            conn: RefCell::new(conn),
+            conn: Mutex::new(conn),
         })
     }
 
@@ -96,7 +96,7 @@ impl Database {
             return Ok(0);
         }
 
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         let indexed_at = std::time::SystemTime::now()
@@ -159,7 +159,7 @@ impl Database {
     }
 
     pub fn insert(&self, path: &str, content_hash: &str, embedding: &[f32]) -> Result<i64> {
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
 
         let indexed_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -186,7 +186,7 @@ impl Database {
     /// Search for similar documents by embedding vector
     /// Returns results grouped by file, ranked by best-matching chunk distance
     pub fn search(&self, query_embedding: &[f32]) -> Result<Vec<SearchResult>> {
-        let conn = self.conn.borrow();
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "WITH candidates AS (
                 SELECT e.rowid as chunk_id, e.distance, m.id as file_id, m.path, c.text
@@ -225,7 +225,7 @@ impl Database {
 
     /// Get document ID by file path
     pub fn get_by_path(&self, path: &str) -> Result<Option<i64>> {
-        let conn = self.conn.borrow();
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id FROM file_metadata WHERE path = ?")?;
 
         let result = stmt.query_row(params![path], |row| row.get(0));
@@ -239,7 +239,7 @@ impl Database {
 
     /// Delete a document by ID
     pub fn delete(&self, id: i64) -> Result<()> {
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM chunks WHERE file_id = ?", params![id])?;
         tx.execute("DELETE FROM file_metadata WHERE id = ?", params![id])?;
@@ -263,7 +263,7 @@ impl Database {
 
     /// Check if a file needs re-indexing based on content hash
     pub fn needs_reindex(&self, path: &str, content_hash: &str) -> Result<bool> {
-        let conn = self.conn.borrow();
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT content_hash FROM file_metadata WHERE path = ?")?;
 
         let result: std::result::Result<String, _> =
@@ -287,7 +287,7 @@ impl Database {
             .get_by_path(path)?
             .ok_or_else(|| anyhow::anyhow!("Document not found: {}", path))?;
 
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         let indexed_at = std::time::SystemTime::now()
@@ -327,7 +327,7 @@ impl Database {
 
     /// Get total count of indexed documents
     pub fn count(&self) -> Result<i64> {
-        let conn = self.conn.borrow();
+        let conn = self.conn.lock().unwrap();
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM file_metadata", [], |row| row.get(0))?;
         Ok(count)
@@ -341,7 +341,7 @@ impl Database {
         content_hash: &str,
         chunks: &[(String, Vec<f32>)],
     ) -> Result<()> {
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         let indexed_at = std::time::SystemTime::now()

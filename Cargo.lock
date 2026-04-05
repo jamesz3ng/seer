@@ -2483,6 +2483,7 @@ dependencies = [
  "hex",
  "ignore",
  "pdfium-render",
+ "rayon",
  "rusqlite",
  "sha2",
  "sqlite-vec",
