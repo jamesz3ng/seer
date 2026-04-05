@@ -168,11 +168,16 @@ fn index(path: &str) {
     );
 
     // Phase 2: Process files in parallel (parse, hash, chunk, embed)
-    // Each rayon thread gets its own Embedder instance via map_init (~20MB each)
+    // Each rayon thread gets its own Embedder instance via map_init (~20MB each).
+    // Serialize creation to avoid ONNX runtime concurrent initialization crashes.
+    let init_lock = std::sync::Mutex::new(());
     let results: Vec<FileOutcome> = entries
         .par_iter()
         .map_init(
-            || embedder::Embedder::new().expect("Failed to init embedder"),
+            || {
+                let _guard = init_lock.lock().unwrap();
+                embedder::Embedder::new().expect("Failed to init embedder")
+            },
             |embedder, entry| {
                 let file_path = entry.path();
                 let path_str = match file_path.to_str() {

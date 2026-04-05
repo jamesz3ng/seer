@@ -1,8 +1,12 @@
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use pdfium_render::prelude::*;
+
+/// Serialize PDF parsing — pdfium's C library is not truly safe for concurrent access
+/// despite the `thread_safe` feature flag.
+static PDF_LOCK: Mutex<()> = Mutex::new(());
 
 /// Global Pdfium instance - initialized once on first use, then reused.
 /// This avoids the overhead of loading the library for each PDF file.
@@ -120,6 +124,7 @@ fn parse_csv(path: &Path) -> Result<String> {
 /// Parse PDF using PDFium (Google's PDF library from Chromium).
 /// Much faster than pure-Rust PDF libraries, especially for large documents.
 fn parse_pdf(path: &Path) -> Result<String> {
+    let _guard = PDF_LOCK.lock().unwrap();
     let pdfium = get_pdfium()?;
 
     let document = pdfium
