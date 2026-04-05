@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -35,19 +34,12 @@ pub enum Commands {
     },
 }
 
-struct FileParseResult {
+struct ParsedFile {
     path: String,
     hash: String,
     is_pdf: bool,
     chunks: Vec<String>,
     parse_time: Duration,
-}
-
-struct EmbedWorkItem {
-    path: String,
-    hash: String,
-    is_pdf: bool,
-    text: String,
 }
 
 #[derive(Debug, Default)]
@@ -133,12 +125,10 @@ pub fn run(config: Config) {
 fn index(path: &str) {
     let start = Instant::now();
 
-    println!("Initializing embedding model...");
-    drop(embedder::Embedder::new().expect("Failed to initialise embedder"));
-
     let db = db::Database::open().expect("Failed to open database");
 
-    // Phase 1: Collect all supported file paths
+    // Phase 1: Parallel Parse and Chunk (Rayon handles I/O concurrency)
+    println!("Phase 1: Walking directory and collecting files...");
     let entries: Vec<_> = WalkBuilder::new(path)
         .build()
         .filter_map(|r| match r {
@@ -153,12 +143,11 @@ fn index(path: &str) {
         .collect();
 
     println!(
-        "Found {} supported files, processing in parallel...",
+        "Found {} supported files, parsing in parallel...",
         entries.len()
     );
 
-    // Phase 2: Parallel parse + chunk (I/O bound)
-    let parse_results: Vec<FileParseResult> = entries
+    let parse_results: Vec<ParsedFile> = entries
         .par_iter()
         .filter_map(|entry| {
             let file_path = entry.path();
@@ -170,6 +159,7 @@ fn index(path: &str) {
                 .map(|e| e.eq_ignore_ascii_case("pdf"))
                 .unwrap_or(false);
 
+            // Hash file content
             let file_hash = match hash_file_bytes(file_path) {
                 Ok(h) => h,
                 Err(err) => {
@@ -178,8 +168,9 @@ fn index(path: &str) {
                 }
             };
 
+            // Check if file needs reindexing (DB is thread-safe with Mutex)
             match db.needs_reindex(path_str, &file_hash) {
-                Ok(false) => return None,
+                Ok(false) => return None, // Skip unchanged files
                 Ok(true) => {}
                 Err(err) => {
                     eprintln!("Error checking reindex for {}: {}", path_str, err);
@@ -187,6 +178,7 @@ fn index(path: &str) {
                 }
             }
 
+            // Parse file content
             let parse_start = Instant::now();
             let content = match parser::parse_file(file_path) {
                 Ok(c) => c,
@@ -201,6 +193,7 @@ fn index(path: &str) {
                 return None;
             }
 
+            // Chunk the content
             let chunks: Vec<String> = chunker::chunk_text(&content)
                 .into_iter()
                 .filter(|c| c.len() >= 50)
@@ -210,7 +203,7 @@ fn index(path: &str) {
                 return None;
             }
 
-            Some(FileParseResult {
+            Some(ParsedFile {
                 path: path_str.to_string(),
                 hash: file_hash,
                 is_pdf,
@@ -220,9 +213,7 @@ fn index(path: &str) {
         })
         .collect();
 
-    // Phase 3: Flatten + parallel embed (CPU bound)
-    const EMBED_BATCH_SIZE: usize = 64;
-
+    // Collect stats from Phase 1
     let total_parse_count = parse_results.len();
     let total_parse_time: Duration = parse_results.iter().map(|r| r.parse_time).sum();
     let pdf_count = parse_results.iter().filter(|r| r.is_pdf).count();
@@ -232,49 +223,72 @@ fn index(path: &str) {
         .map(|r| r.parse_time)
         .sum();
 
-    let all_chunks: Vec<EmbedWorkItem> = parse_results
-        .into_iter()
-        .flat_map(|r| {
-            let path = r.path.clone();
-            let hash = r.hash.clone();
-            let is_pdf = r.is_pdf;
-            r.chunks.into_iter().map(move |text| EmbedWorkItem {
-                path: path.clone(),
-                hash: hash.clone(),
-                is_pdf,
-                text,
-            })
-        })
+    println!("Phase 1 complete: {} files parsed", total_parse_count);
+
+    // Phase 2: Flatten, Sort, and Embed (Main thread with manual batching)
+    println!("Phase 2: Flattening and sorting chunks for embedding...");
+
+    // Flatten all chunks as indexed string references WITHOUT cloning
+    let mut indexed_chunks: Vec<(usize, &str)> = parse_results
+        .iter()
+        .flat_map(|parsed_file| parsed_file.chunks.iter().map(|s| s.as_str()))
+        .enumerate()
         .collect();
 
-    let embed_start = Instant::now();
-    let mut embedder = embedder::Embedder::new().expect("Failed to init embedder");
-    let mut embedded_chunks: Vec<(String, String, bool, String, Vec<f32>)> = Vec::new();
+    let total_chunks = indexed_chunks.len();
+    println!("Embedding {} total chunks using fastembed...", total_chunks);
 
-    for chunk_batch in all_chunks.chunks(EMBED_BATCH_SIZE) {
-        let texts: Vec<&str> = chunk_batch.iter().map(|c| c.text.as_str()).collect();
-        let embeddings = embedder.embed(texts).expect("Failed to embed chunks");
-        for (item, emb) in chunk_batch.iter().zip(embeddings) {
-            embedded_chunks.push((
-                item.path.clone(),
-                item.hash.clone(),
-                item.is_pdf,
-                item.text.clone(),
-                emb,
-            ));
-        }
+    // Sort by length to eliminate padding overhead
+    indexed_chunks.sort_unstable_by_key(|(_, text)| text.len());
+
+    let sorted_texts: Vec<&str> = indexed_chunks.iter().map(|(_, text)| *text).collect();
+
+    let embed_start = Instant::now();
+    let embedder = embedder::Embedder::new().expect("Failed to initialize embedder");
+
+    const BATCH_SIZE: usize = 64;
+    let mut sorted_embeddings = Vec::with_capacity(total_chunks);
+
+    let total_batches = (total_chunks + BATCH_SIZE - 1) / BATCH_SIZE;
+
+    // Process the chunks in slices of 256
+    for (batch_idx, chunk_slice) in sorted_texts.chunks(BATCH_SIZE).enumerate() {
+        println!(
+            "  Embedding batch {}/{} ({} chunks)...",
+            batch_idx + 1,
+            total_batches,
+            chunk_slice.len()
+        );
+
+        let batch_embeddings = embedder
+            .embed_batch(chunk_slice.to_vec())
+            .expect("Failed to embed chunk slice");
+
+        sorted_embeddings.extend(batch_embeddings);
     }
+
     let embed_time = embed_start.elapsed();
 
-    // Phase 4: Group by file + sequential DB write
-    let mut by_file: HashMap<String, (String, bool, Vec<(String, Vec<f32>)>)> = HashMap::new();
-    for (path, hash, is_pdf, text, embedding) in embedded_chunks {
-        by_file
-            .entry(path)
-            .or_insert_with(|| (hash, is_pdf, Vec::new()))
-            .2
-            .push((text, embedding));
-    }
+    println!(
+        "Phase 2 complete: {} chunks embedded in {:.2}s",
+        total_chunks,
+        embed_time.as_secs_f64()
+    );
+
+    // Restore original order by sorting back using the original indices
+    let mut indexed_embeddings: Vec<(usize, Vec<f32>)> = indexed_chunks
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .zip(sorted_embeddings)
+        .collect();
+
+    indexed_embeddings.sort_unstable_by_key(|(idx, _)| *idx);
+
+    let all_embeddings: Vec<Vec<f32>> =
+        indexed_embeddings.into_iter().map(|(_, emb)| emb).collect();
+
+    // Phase 3: Unflatten and Write to DB (Main thread, sequential)
+    println!("Phase 3: Writing to database...");
 
     let mut stats = IndexStats::default();
     stats.parsing_time = total_parse_time;
@@ -284,15 +298,29 @@ fn index(path: &str) {
     stats.other_file_count = total_parse_count - pdf_count;
 
     let db_start = Instant::now();
-    for (path, (hash, _is_pdf, chunks)) in by_file {
-        let chunk_count = chunks.len();
-        match db.replace_file(&path, &hash, &chunks) {
+    let mut embedding_iter = all_embeddings.into_iter();
+
+    for parsed_file in parse_results {
+        // Zip owned chunks with their embeddings (consumes the chunks array)
+        let file_embeddings: Vec<(String, Vec<f32>)> = parsed_file
+            .chunks
+            .into_iter()
+            .map(|chunk| {
+                let embedding = embedding_iter
+                    .next()
+                    .expect("Mismatch between chunks and embeddings");
+                (chunk, embedding)
+            })
+            .collect();
+
+        let chunk_count = file_embeddings.len();
+        match db.replace_file(&parsed_file.path, &parsed_file.hash, &file_embeddings) {
             Ok(()) => {
                 stats.files_indexed += 1;
-                println!("Indexed {} ({} chunks)", path, chunk_count);
+                println!("Indexed {} ({} chunks)", parsed_file.path, chunk_count);
             }
             Err(err) => {
-                eprintln!("Error writing {} to DB: {}", path, err);
+                eprintln!("Error writing {} to DB: {}", parsed_file.path, err);
                 stats.files_errored += 1;
             }
         }
@@ -313,10 +341,12 @@ fn hash_file_bytes(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 fn search(query: &str) {
-    let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
+    let embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
     let db = db::Database::open().expect("Failed to open database");
 
-    let embeddings = embedder.embed(vec![query]).expect("Failed to embed query");
+    let embeddings = embedder
+        .embed_batch(vec![query])
+        .expect("Failed to embed query");
 
     let results = db
         .search(&embeddings[0])
@@ -334,15 +364,6 @@ fn search(query: &str) {
             result.path,
             result.distance
         );
-    }
-}
-
-fn truncate_snippet(text: &str) -> String {
-    let max_len = 120;
-    if text.len() <= max_len {
-        text.trim().to_string()
-    } else {
-        format!("{}...", &text[..max_len].trim())
     }
 }
 

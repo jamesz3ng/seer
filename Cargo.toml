@@ -9,11 +9,14 @@ clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4.25"
 pdfium-render = { version = "0.9", default-features = false, features = ["thread_safe", "pdfium_latest"] }
 csv = "1.4"
-fastembed = "5"
 sqlite-vec = "0.1.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 dirs = "6.0.0"
 bytemuck = { version = "1.25.0", features = ["derive"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
 rayon = "1.10"
+fastembed = "4.4.0"
+indicatif = "0.17"
