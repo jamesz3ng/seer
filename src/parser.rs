@@ -73,8 +73,14 @@ pub fn is_supported(path: &Path) -> bool {
 }
 
 fn parse_text(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read text file: {}", path.display()))
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            // Non-UTF8 file - return empty string to signal skip
+            Ok(String::new())
+        }
+        Err(e) => Err(e).with_context(|| format!("Failed to read file: {}", path.display())),
+    }
 }
 
 fn parse_csv(path: &Path) -> Result<String> {

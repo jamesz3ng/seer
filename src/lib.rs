@@ -170,6 +170,12 @@ fn index(path: &str) {
         };
         let parse_elapsed = parse_start.elapsed();
 
+        // Skip empty content (e.g., non-UTF8 files, empty files)
+        if content.is_empty() {
+            stats.files_skipped += 1;
+            continue;
+        }
+
         // Accumulate parsing time by file type
         stats.parsing_time += parse_elapsed;
         if extension == "pdf" {
