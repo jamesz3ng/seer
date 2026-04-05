@@ -127,14 +127,11 @@ fn index(path: &str) {
     let mut embedder = embedder::Embedder::new().expect("Failed to initialise embedder");
     let db = db::Database::open().expect("Failed to open database");
 
-    const MAX_CHUNKS_PER_BATCH: usize = 64;
-    let mut batch: Vec<(String, String, Vec<String>)> = Vec::with_capacity(MAX_CHUNKS_PER_BATCH);
-    let mut total_chunks = 0;
     let mut stats = IndexStats::default();
 
     let walker = WalkBuilder::new(path).build();
     for result in walker {
-        println!("current at {:?}", result);
+        println!("indexing at {:?}", result);
 
         let entry = match result {
             Ok(e) => e,
@@ -213,30 +210,19 @@ fn index(path: &str) {
             }
         }
 
-        total_chunks += chunks.len();
-        batch.push((path_str.to_string(), content_hash, chunks));
-
-        if total_chunks >= MAX_CHUNKS_PER_BATCH {
-            match flush_batch(&mut embedder, &db, &mut batch) {
-                Ok((count, embed_time, db_time)) => {
-                    stats.files_indexed += count;
-                    stats.embedding_time += embed_time;
-                    stats.db_time += db_time;
-                }
-                Err(err) => eprintln!("Error flushing batch: {}", err),
-            }
-            total_chunks = 0;
-        }
-    }
-
-    if !batch.is_empty() {
-        match flush_batch(&mut embedder, &db, &mut batch) {
-            Ok((count, embed_time, db_time)) => {
-                stats.files_indexed += count;
+        // Process this file: embed chunks in batches of 64, then insert to DB
+        let chunk_count = chunks.len();
+        match process_file(&mut embedder, &db, path_str, &content_hash, chunks) {
+            Ok((embed_time, db_time)) => {
+                stats.files_indexed += 1;
                 stats.embedding_time += embed_time;
                 stats.db_time += db_time;
+                println!("Indexed {} ({} chunks)", path_str, chunk_count);
             }
-            Err(err) => eprintln!("Error flushing batch: {}", err),
+            Err(err) => {
+                eprintln!("Error processing {}: {}", path_str, err);
+                stats.files_errored += 1;
+            }
         }
     }
 
@@ -244,50 +230,39 @@ fn index(path: &str) {
     stats.print_summary(elapsed);
 }
 
-/// Flushes a batch of files by embedding them and inserting into the database.
-/// Returns (count, embedding_time, db_time) for performance tracking.
-fn flush_batch(
+/// Process a single file: embed its chunks in batches of 64, then insert to DB atomically.
+/// Returns (embedding_time, db_time) for performance tracking.
+fn process_file(
     embedder: &mut embedder::Embedder,
     db: &db::Database,
-    batch: &mut Vec<(String, String, Vec<String>)>,
-) -> anyhow::Result<(usize, Duration, Duration)> {
-    // Flatten all chunks across files into a single list for embedding
-    let all_texts: Vec<&str> = batch
-        .iter()
-        .flat_map(|(_, _, chunks)| chunks.iter().map(|t| t.as_str()))
-        .collect();
+    path: &str,
+    content_hash: &str,
+    chunks: Vec<String>,
+) -> anyhow::Result<(Duration, Duration)> {
+    const EMBED_BATCH_SIZE: usize = 64;
 
-    // Time the embedding operation
-    let embed_start = Instant::now();
-    let embeddings = embedder.embed(all_texts)?;
-    let embed_time = embed_start.elapsed();
+    let mut total_embed_time = Duration::ZERO;
+    let mut all_embeddings: Vec<(String, Vec<f32>)> = Vec::with_capacity(chunks.len());
 
-    // Map embeddings back to their chunks
-    let mut embed_idx = 0;
-    let entries: Vec<(String, String, Vec<(String, Vec<f32>)>)> = batch
-        .drain(..)
-        .map(|(path, hash, chunks)| {
-            let chunk_count = chunks.len();
-            let chunks_with_embeddings: Vec<(String, Vec<f32>)> = chunks
-                .into_iter()
-                .map(|text| {
-                    let embedding = embeddings[embed_idx].clone();
-                    embed_idx += 1;
-                    (text, embedding)
-                })
-                .collect();
-            assert_eq!(chunk_count, chunks_with_embeddings.len());
-            (path, hash, chunks_with_embeddings)
-        })
-        .collect();
+    // Embed in batches of 64 (not all at once!) to prevent OOM
+    for chunk_batch in chunks.chunks(EMBED_BATCH_SIZE) {
+        let texts: Vec<&str> = chunk_batch.iter().map(|s| s.as_str()).collect();
 
-    // Time the database operation
+        let embed_start = Instant::now();
+        let embeddings = embedder.embed(texts)?;
+        total_embed_time += embed_start.elapsed();
+
+        for (chunk, embedding) in chunk_batch.iter().zip(embeddings) {
+            all_embeddings.push((chunk.clone(), embedding));
+        }
+    }
+
+    // Insert to DB atomically (replaces old data if file was previously indexed)
     let db_start = Instant::now();
-    let count = db.batch_insert(&entries)?;
+    db.replace_file(path, content_hash, &all_embeddings)?;
     let db_time = db_start.elapsed();
 
-    println!("Flushed {} files", count);
-    Ok((count, embed_time, db_time))
+    Ok((total_embed_time, db_time))
 }
 
 fn hash_content(content: &str) -> String {
