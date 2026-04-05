@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck;
-use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
+use rusqlite::{ffi::sqlite3_auto_extension, params, Connection};
 use sqlite_vec::sqlite3_vec_init;
 use std::sync::Mutex;
 

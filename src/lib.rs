@@ -191,26 +191,15 @@ fn index(path: &str) {
                     .map(|e| e.eq_ignore_ascii_case("pdf"))
                     .unwrap_or(false);
 
-                // Parse
-                let parse_start = Instant::now();
-                let content = match parser::parse_file(file_path) {
-                    Ok(c) => c,
+                // Hash raw file bytes first (fast) to skip unchanged files
+                let file_hash = match hash_file_bytes(file_path) {
+                    Ok(h) => h,
                     Err(err) => {
-                        return FileOutcome::Error(format!(
-                            "Error parsing {}: {}",
-                            path_str, err
-                        ));
+                        return FileOutcome::Error(format!("Error reading {}: {}", path_str, err));
                     }
                 };
-                let parse_time = parse_start.elapsed();
 
-                if content.is_empty() {
-                    return FileOutcome::Skipped;
-                }
-
-                // Hash and check if reindex needed
-                let content_hash = hash_content(&content);
-                match db.needs_reindex(path_str, &content_hash) {
+                match db.needs_reindex(path_str, &file_hash) {
                     Ok(false) => return FileOutcome::Skipped,
                     Ok(true) => {}
                     Err(err) => {
@@ -219,6 +208,20 @@ fn index(path: &str) {
                             path_str, err
                         ));
                     }
+                }
+
+                // Parse (expensive, only do if file changed)
+                let parse_start = Instant::now();
+                let content = match parser::parse_file(file_path) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return FileOutcome::Error(format!("Error parsing {}: {}", path_str, err));
+                    }
+                };
+                let parse_time = parse_start.elapsed();
+
+                if content.is_empty() {
+                    return FileOutcome::Skipped;
                 }
 
                 // Chunk
@@ -234,8 +237,7 @@ fn index(path: &str) {
                 // Embed in batches of 64
                 const EMBED_BATCH_SIZE: usize = 64;
                 let mut total_embed_time = Duration::ZERO;
-                let mut all_embeddings: Vec<(String, Vec<f32>)> =
-                    Vec::with_capacity(chunks.len());
+                let mut all_embeddings: Vec<(String, Vec<f32>)> = Vec::with_capacity(chunks.len());
 
                 for chunk_batch in chunks.chunks(EMBED_BATCH_SIZE) {
                     let texts: Vec<&str> = chunk_batch.iter().map(|s| s.as_str()).collect();
@@ -258,7 +260,7 @@ fn index(path: &str) {
 
                 FileOutcome::Indexed {
                     path: path_str.to_string(),
-                    hash: content_hash,
+                    hash: file_hash,
                     chunks: all_embeddings,
                     embed_time: total_embed_time,
                     parse_time,
@@ -318,11 +320,12 @@ fn index(path: &str) {
     stats.print_summary(elapsed);
 }
 
-fn hash_content(content: &str) -> String {
+fn hash_file_bytes(path: &std::path::Path) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    hex::encode(hasher.finalize())
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn search(query: &str) {
