@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck;
-use rusqlite::{ffi::sqlite3_auto_extension, params, Connection};
+use rusqlite::{Connection, ffi::sqlite3_auto_extension, params};
 use sqlite_vec::sqlite3_vec_init;
 use std::cell::RefCell;
 
@@ -9,7 +9,7 @@ pub const EMBEDDING_DIM: usize = 384;
 /// Result from a semantic search query
 #[derive(Debug)]
 pub struct SearchResult {
-    pub id: i64,
+    pub file_id: i64,
     pub path: String,
     pub snippet: String,
     pub distance: f32,
@@ -184,22 +184,34 @@ impl Database {
     }
 
     /// Search for similar documents by embedding vector
-    pub fn search(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<SearchResult>> {
+    /// Returns results grouped by file, ranked by best-matching chunk distance
+    pub fn search(&self, query_embedding: &[f32]) -> Result<Vec<SearchResult>> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
-            "SELECT e.rowid, e.distance, m.path, c.text
-            FROM embeddings e
-            JOIN chunks c ON e.rowid = c.id
-            JOIN file_metadata m ON c.file_id = m.id
-            WHERE e.embedding MATCH ? AND k = ?
-            ORDER BY e.distance",
+            "WITH candidates AS (
+                SELECT e.rowid as chunk_id, e.distance, m.id as file_id, m.path, c.text
+                FROM embeddings e
+                JOIN chunks c ON e.rowid = c.id
+                JOIN file_metadata m ON c.file_id = m.id
+                WHERE e.embedding MATCH ? AND k = 50
+            ),
+            ranked AS (
+                SELECT file_id, distance, path, text,
+                       ROW_NUMBER() OVER (PARTITION BY path ORDER BY distance) as rn
+                FROM candidates
+            )
+            SELECT file_id, distance, path, text
+            FROM ranked
+            WHERE rn = 1
+            ORDER BY distance
+            LIMIT 5",
         )?;
 
         let rows = stmt.query_map(
-            params![bytemuck::cast_slice::<f32, u8>(query_embedding), limit],
+            params![bytemuck::cast_slice::<f32, u8>(query_embedding)],
             |row| {
                 Ok(SearchResult {
-                    id: row.get(0)?,
+                    file_id: row.get(0)?,
                     distance: row.get(1)?,
                     path: row.get(2)?,
                     snippet: row.get(3)?,

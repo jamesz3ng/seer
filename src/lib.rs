@@ -279,7 +279,7 @@ fn search(query: &str) {
     let embeddings = embedder.embed(vec![query]).expect("Failed to embed query");
 
     let results = db
-        .search(&embeddings[0], 5)
+        .search(&embeddings[0])
         .expect("Failed to search database");
 
     if results.is_empty() {
@@ -294,7 +294,6 @@ fn search(query: &str) {
             result.path,
             result.distance
         );
-        println!("   {}", truncate_snippet(&result.snippet));
     }
 }
 
