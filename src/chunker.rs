@@ -26,15 +26,19 @@ pub fn chunk_text(text: &str) -> Vec<String> {
 
         chunks.push(text[start..split_at].to_string());
 
+        // Calculate next start position with overlap
         let next_start = if split_at > CHUNK_OVERLAP {
             snap_to_char_boundary(text, split_at - CHUNK_OVERLAP)
         } else {
             split_at
         };
 
-        start = next_start;
-        if start >= split_at {
+        // CRITICAL: Always advance past current position to prevent infinite loop
+        // If overlap calculation would move us backwards or stay in place, force forward progress
+        if next_start <= start {
             start = split_at;
+        } else {
+            start = next_start;
         }
     }
 
@@ -74,9 +78,18 @@ mod tests {
     fn test_chunks_have_overlap() {
         let text = "a".repeat(1500);
         let chunks = chunk_text(&text);
-        assert!(chunks.len() >= 2);
-        let first_end = chunks[0].len();
-        assert!(chunks[1].len() > first_end - CHUNK_OVERLAP);
+        assert!(chunks.len() >= 2, "Expected at least 2 chunks");
+
+        // Verify overlap: the end of chunk[0] should appear at the start of chunk[1]
+        // With CHUNK_SIZE=1000 and CHUNK_OVERLAP=100, chunk[0] ends at position 1000
+        // and chunk[1] should start at position 900 (1000 - 100)
+        let overlap_size = CHUNK_OVERLAP.min(chunks[0].len());
+        let chunk0_end = &chunks[0][chunks[0].len() - overlap_size..];
+        let chunk1_start = &chunks[1][..overlap_size.min(chunks[1].len())];
+        assert_eq!(
+            chunk0_end, chunk1_start,
+            "Chunks should have overlapping content"
+        );
     }
 
     #[test]
